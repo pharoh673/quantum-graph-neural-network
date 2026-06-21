@@ -64,29 +64,47 @@ every panel means something for a *graph* model:
 
 ---
 
-## 🖱️ The interactive editor
+## 🖱️ The interactive playground
 
-Run `python interactive.py` and reshape the graph with your mouse. The quantum
-model re-templates its circuit and re-predicts after **every** edit.
+Run `python interactive.py` to get a hands-on app built around **one fixed
+dataset** (the triangle task). On the right you **pick a model** of a given
+complexity; on the left you **reshape the graph** with your mouse. The chosen
+quantum model re-runs its message passing and re-predicts after **every** edit.
 
-**Before — the graph has a triangle (0–1–2):** the model says *Has triangle* (86%).
-
-<p align="center">
-  <img src="assets/editor_has_triangle.png" width="720" alt="Editor: graph with a triangle">
-</p>
-
-**After — remove the middle dot, the triangle is gone:** the model instantly
-flips to *No triangle* (100%). The panel even shows how big the change was
-(`Δ prediction = 0.86`).
+**Pick the deep model (L=3):** it scores 100% on the dataset and reads your
+graph confidently.
 
 <p align="center">
-  <img src="assets/editor_no_triangle.png" width="720" alt="Editor: triangle removed, prediction flips">
+  <img src="assets/playground_deep.png" width="820" alt="Playground with the deep model selected">
 </p>
+
+**Pick the simplest model (L=0) — same graph:** the accuracy bar chart drops to
+87%, because a model with **no message passing can't really "see" edges**. This
+is the whole point: *more capable model → higher accuracy on the same data.*
+
+<p align="center">
+  <img src="assets/playground_simple.png" width="820" alt="Playground with the simplest model selected">
+</p>
+
+**Choose a model (simple → complex), all trained on the same fixed dataset:**
+
+| Model | Message-passing hops | Validation accuracy |
+|---|---|---|
+| L=0 · no hops | 0 | 87% |
+| L=1 · shallow | 1 | 87% |
+| L=2 · medium | 2 | 97% |
+| L=3 · deep | 3 | **100%** |
+
+> 💡 You need **at least 2 hops** for the quantum model to detect a triangle —
+> a clear, honest example of *model complexity vs accuracy*.
 
 What you can do:
+- **Choose a model** — click any model button or its bar; everything updates.
 - **Add node** — click empty space (adds a qubit).
 - **Remove node** — click a dot (removes it and its lines).
 - **Toggle edge** — click two dots (adds/removes a quantum connection).
+  Try: 3 nodes + 2 edges (*no triangle*) → add the third edge (*triangle!*) and
+  watch the prediction flip.
 - **⟲ Permute** — randomly relabel the dots; the prediction must stay the same.
   The screen prints the difference (it's ~0), proving the symmetry.
 - **Reset** — back to the starting graph.
@@ -117,12 +135,14 @@ Training curves from the default run (`outputs/training_curve.png`):
 pip install -r requirements.txt
 
 python train.py          # trains + writes the movie (MP4 + GIF) and metrics
-python interactive.py    # opens the live graph editor (needs trained model.pt)
+python zoo.py            # trains the model zoo (simple→complex) for the playground
+python interactive.py    # opens the interactive model playground
 ```
 
-`python train.py` writes everything into `outputs/`:
-`qgnn_training.mp4`, `qgnn_training.gif`, `training_curve.png`, `metrics.json`,
-and `model.pt` (the trained weights the editor loads).
+`python train.py` writes the movie and metrics into `outputs/`
+(`qgnn_training.mp4`, `qgnn_training.gif`, `training_curve.png`, `metrics.json`,
+`model.pt`). `python zoo.py` writes the comparison models into `outputs/zoo/`,
+which the playground loads.
 
 Handy flags:
 ```bash
@@ -189,9 +209,10 @@ quantum models.
 ├── qgnn.py             # the quantum model (QNode + pooling + head) + self-test
 ├── train.py            # training loop + movie export + saves model.pt
 ├── viz.py              # the 4-panel animation
-├── interactive.py      # the live mouse-driven editor
+├── zoo.py              # trains the model zoo (L=0..3) on the fixed dataset
+├── interactive.py      # the interactive model playground (compare + edit)
 ├── assets/             # screenshots used in this README
-└── outputs/            # movie, curves, metrics, trained weights
+└── outputs/            # movie, curves, metrics, trained weights, zoo/
 ```
 
 Run the built-in checks anytime:
