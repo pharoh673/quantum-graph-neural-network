@@ -1,0 +1,20 @@
+# QGNN-viz — pinned to a known-good local CPU stack (Python 3.11+)
+# Default device is PennyLane lightning.qubit (CPU statevector). Everything
+# below runs fully offline; no cloud, no QPU, no paid APIs.
+
+pennylane==0.43.3
+pennylane-lightning==0.43.0
+torch==2.5.1
+networkx==3.4.2
+numpy==2.4.2
+matplotlib==3.10.9
+
+# MP4/GIF export (matplotlib is pointed at the bundled ffmpeg binary)
+imageio==2.37.3
+imageio-ffmpeg==0.6.0
+
+# --- optional extras (NOT required for the default synthetic run) ---
+# GPU statevector for larger graphs (RTX 5060 Ti, CUDA) — enables `--gpu`:
+#   pip install pennylane-lightning-gpu
+# Real MUTAG dataset (enables `--dataset mutag`):
+#   pip install torch_geometric

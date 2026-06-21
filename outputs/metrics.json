@@ -1,0 +1,11 @@
+{
+  "final_loss": 0.2212502360343933,
+  "final_train_acc": 0.9230769230769231,
+  "final_val_acc": 1.0,
+  "best_val_acc": 1.0,
+  "perm_delta_final": 0.0,
+  "L": 3,
+  "lr": 0.12,
+  "epochs": 70,
+  "seed": 1234
+}

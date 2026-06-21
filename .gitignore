@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Datasets downloaded at runtime (MUTAG via torch_geometric)
+.tudata/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Keep the committed demo media in outputs/ (mp4, gif, png, model.pt, metrics)
+# so the repo renders plots and `python interactive.py` works right after clone.
