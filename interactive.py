@@ -27,7 +27,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
-from circuit_model import ArchVQC, make_dataset, train_arch, r2_score
+from circuit_model import ArchVQC, make_dataset, r2_score
 
 # ---- palette -------------------------------------------------------------- #
 BG = "#f5f6f8"
@@ -46,6 +46,7 @@ PICK_RADIUS = 0.08
 MAX_QUBITS = 6
 N_LAYERS = 3          # data re-uploading depth (fixed); edges control expressivity
 EPOCHS = 250
+CHUNK_EPOCHS = 10     # epochs per timer tick (keeps the GUI responsive)
 LR = 0.1
 
 
@@ -64,6 +65,10 @@ class ArchLab:
         self.trained_key = None       # (n, frozenset(edges)) the model was trained on
         self.r2_tr = self.r2_te = None
         self.final_loss = None
+
+        # incremental-training state (timer-driven, so the UI never freezes)
+        self._timer = None
+        self._train_state = None
 
         # graph state (stable ids -> position)
         self.node_pos: Dict[int, Tuple[float, float]] = {}
@@ -160,6 +165,7 @@ class ArchLab:
     def _invalidate(self):
         """Mark the trained model stale (architecture changed)."""
         self.edge_anchor = None
+        self._stop_timer()
 
     def _is_trained(self):
         return self.model is not None and self.trained_key == self._current_key()
@@ -184,25 +190,65 @@ class ArchLab:
         self.status = "Reset to a 3-qubit chain. Press Train."
         self.redraw()
 
+    def _stop_timer(self):
+        if self._timer is not None:
+            try:
+                self._timer.stop()
+            except Exception:
+                pass
+            self._timer = None
+        self._train_state = None
+
     def _on_train(self, _e):
-        _, _, n, eidx = self._snapshot()
+        ids, idx, n, eidx = self._snapshot()
         if n == 0:
             self.status = "Add at least one qubit before training."
             self.redraw(); return
-        self.status = "Training…  (fitting the dataset, a moment)"
-        self.status_txt.set_text(self.status)
-        self.fig.canvas.draw_idle(); self.fig.canvas.flush_events()
-
-        model, losses, r2tr, r2te = train_arch(
-            n, eidx, self.data, L=N_LAYERS, epochs=EPOCHS, lr=LR, seed=0)
+        self._stop_timer()
+        model = ArchVQC(n, eidx, L=N_LAYERS, seed=0)
+        opt = torch.optim.Adam(model.parameters(), lr=LR)
+        self._train_state = {"model": model, "opt": opt, "ep": 0}
         self.model = model
         self.trained_key = self._current_key()
-        self.r2_tr, self.r2_te, self.final_loss = r2tr, r2te, losses[-1]
-        verdict = ("great fit!" if r2te > 0.9 else
-                   "decent" if r2te > 0.5 else "poor — try adding edges")
-        self.status = (f"Trained: test R² = {r2te:.3f}  ({verdict})  ·  "
-                       f"{model.n_params()} weights.")
+        self.r2_tr = self.r2_te = self.final_loss = None
+        self.status = f"Training…  0/{EPOCHS}"
         self.redraw()
+        # train a few epochs per timer tick so the window stays responsive
+        self._timer = self.fig.canvas.new_timer(interval=1)
+        self._timer.add_callback(self._train_step)
+        self._timer.start()
+
+    def _train_step(self):
+        st = self._train_state
+        if st is None:
+            return False
+        model, opt = st["model"], st["opt"]
+        xtr, ytr = self.data["x_train"], self.data["y_train"]
+        last = 0.0
+        for _ in range(CHUNK_EPOCHS):
+            opt.zero_grad()
+            loss = ((model(xtr) - ytr) ** 2).mean()
+            loss.backward()
+            opt.step()
+            last = float(loss.item())
+            st["ep"] += 1
+            if st["ep"] >= EPOCHS:
+                break
+        self.final_loss = last
+        with torch.no_grad():
+            self.r2_te = r2_score(model(self.data["x_test"]), self.data["y_test"])
+            self.r2_tr = r2_score(model(xtr), ytr)
+        if st["ep"] >= EPOCHS:
+            verdict = ("great fit!" if self.r2_te > 0.9 else
+                       "decent" if self.r2_te > 0.5 else "poor — try adding edges")
+            self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
+                           f"{model.n_params()} weights.")
+            self._stop_timer()
+        else:
+            self.status = (f"Training…  {st['ep']}/{EPOCHS}    "
+                           f"test R² = {self.r2_te:.3f}")
+        self.redraw()
+        return True
 
     def _on_click(self, event):
         if event.inaxes is not self.ax or event.xdata is None:
@@ -314,20 +360,24 @@ class ArchLab:
         ax = self.ax_metrics; ax.clear(); ax.set_axis_off()
         rows = [f"qubits: {n}     edges: {len(eidx)}     "
                 f"re-uploading layers: {N_LAYERS}"]
-        if trained:
+        have_score = trained and self.r2_te is not None
+        if have_score:
             r2 = self.r2_te
             pct = max(0.0, r2) * 100
             rows.append("")
             rows.append(f"TEST ACCURACY (R²):  {r2:+.3f}   ≈ {pct:.0f}%")
             rows.append(f"train R²: {self.r2_tr:+.3f}     final MSE: {self.final_loss:.4f}")
             rows.append(f"trainable weights: {self.model.n_params()}")
+        elif self._train_state is not None:
+            rows.append("")
+            rows.append("training…  (the window stays responsive)")
         else:
             rows.append("")
             rows.append("architecture changed — press  ▶ Train  to fit & score")
         ax.text(0.0, 1.0, "\n".join(rows), va="top", ha="left", family="monospace",
                 fontsize=11, color=INK, transform=ax.transAxes)
         # accuracy bar
-        if trained:
+        if have_score:
             pct = max(0.0, min(1.0, self.r2_te))
             ax.add_patch(plt.Rectangle((0.0, -0.15), 1.0, 0.10,
                                        transform=ax.transAxes, color="#e0e0e0"))

@@ -93,7 +93,8 @@ On the **left** you build your model; on the **right** you see the dataset
 - **Add qubit** — click empty space (adds a qubit, up to 6).
 - **Remove qubit** — click a qubit.
 - **Toggle edge** — click two qubits to add/remove an entangling gate.
-- **▶ Train this model** — fits the current architecture and reports accuracy.
+- **▶ Train this model** — fits the current architecture (training runs live, so
+  the window stays responsive and you watch the curve improve) and reports R².
 - **Reset** — back to the starting 3-qubit chain.
 
 **Try this:** start from the 3-qubit chain → press **Train** (~93%). Switch to
