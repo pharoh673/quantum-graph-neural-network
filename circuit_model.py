@@ -128,6 +128,45 @@ class ArchVQC(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
+# process worker (runs in a SEPARATE process so the GUI never blocks)
+# --------------------------------------------------------------------------- #
+def train_worker_proc(spec: dict, data_np: dict, q):
+    """Train in a child process; stream snapshots back through queue ``q``.
+
+    Must stay top-level and use only picklable arguments (plain dicts / numpy).
+    A separate process sidesteps the GIL entirely, so the main GUI process stays
+    fully responsive while this number-crunches.
+    """
+    import numpy as _np
+    import torch as _torch
+
+    try:
+        n, edges = spec["n"], [tuple(e) for e in spec["edges"]]
+        L, lr, epochs, chunk = spec["L"], spec["lr"], spec["epochs"], spec["chunk"]
+        xtr = _torch.tensor(data_np["x_train"]); ytr = _torch.tensor(data_np["y_train"])
+        xte = _torch.tensor(data_np["x_test"]); yte = _torch.tensor(data_np["y_test"])
+        xg = _torch.tensor(data_np["grid"])
+        model = ArchVQC(n, edges, L=L, seed=0)
+        opt = _torch.optim.Adam(model.parameters(), lr=lr)
+        for ep in range(1, epochs + 1):
+            opt.zero_grad()
+            loss = ((model(xtr) - ytr) ** 2).mean()
+            loss.backward()
+            opt.step()
+            if ep % chunk == 0 or ep == epochs:
+                with _torch.no_grad():
+                    pred = model(xg).detach().numpy().astype("float32")
+                    r2te = r2_score(model(xte), yte)
+                    r2tr = r2_score(model(xtr), ytr)
+                a = model.a.detach().abs().numpy().astype("float32")
+                q.put({"ep": ep, "pred": pred, "r2_te": r2te, "r2_tr": r2tr,
+                       "loss": float(loss.item()), "a": a,
+                       "n_params": model.n_params(), "done": ep >= epochs})
+    except Exception as exc:  # surface any failure to the GUI instead of hanging
+        q.put({"error": repr(exc), "done": True})
+
+
+# --------------------------------------------------------------------------- #
 # training + metric
 # --------------------------------------------------------------------------- #
 def r2_score(pred: torch.Tensor, y: torch.Tensor) -> float:
