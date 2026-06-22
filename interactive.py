@@ -450,9 +450,16 @@ class ArchLab:
 def main():
     data = make_dataset("chirp", seed=0)
     print(f"[archlab] dataset: {data['name']}")
-    ArchLab(data)
+    # Keep a STRONG reference to the app for the whole lifetime of the window.
+    # matplotlib stores widget callbacks as weak references, so if this instance
+    # is garbage-collected the buttons silently stop responding. Stashing it on
+    # the module keeps it (and every button callback) alive until the GUI closes.
+    global _APP
+    _APP = ArchLab(data)
     plt.show()
 
+
+_APP = None
 
 if __name__ == "__main__":
     main()
