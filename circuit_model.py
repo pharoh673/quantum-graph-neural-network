@@ -128,61 +128,6 @@ class ArchVQC(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
-# persistent process worker (runs in a SEPARATE process so the GUI never blocks)
-# --------------------------------------------------------------------------- #
-def persistent_worker(cmd_q, res_q, stop_ev):
-    """Long-lived training process.
-
-    Started ONCE at GUI launch (so PyTorch/PennyLane import only once and every
-    Train press is instant). It waits for jobs on ``cmd_q``, trains, and streams
-    snapshots back on ``res_q``.  A job is cancelled by setting ``stop_ev`` — the
-    worker abandons the current run and returns to waiting (no process is ever
-    killed, which avoids Queue-teardown hangs on Windows).
-    """
-    import torch as _torch
-
-    while True:
-        job = cmd_q.get()                 # blocks until there is work
-        if job is None:                   # shutdown sentinel
-            return
-        stop_ev.clear()                   # this job owns the stop flag now
-        try:
-            _run_job(job, res_q, stop_ev, _torch)
-        except Exception as exc:          # surface failures instead of hanging
-            res_q.put({"id": job.get("id"), "error": repr(exc), "done": True})
-
-
-def _run_job(job, res_q, stop_ev, _torch):
-    jid = job["id"]
-    n, edges = job["n"], [tuple(e) for e in job["edges"]]
-    L, lr, epochs, chunk = job["L"], job["lr"], job["epochs"], job["chunk"]
-    d = job["data"]
-    xtr = _torch.tensor(d["x_train"]); ytr = _torch.tensor(d["y_train"])
-    xte = _torch.tensor(d["x_test"]); yte = _torch.tensor(d["y_test"])
-    xg = _torch.tensor(d["grid"])
-    model = ArchVQC(n, edges, L=L, seed=0)
-    opt = _torch.optim.Adam(model.parameters(), lr=lr)
-    losses = []
-    for ep in range(1, epochs + 1):
-        if stop_ev.is_set():              # cancelled by the GUI -> abandon job
-            return
-        opt.zero_grad()
-        loss = ((model(xtr) - ytr) ** 2).mean()
-        loss.backward()
-        opt.step()
-        losses.append(float(loss.item()))
-        if ep % chunk == 0 or ep == epochs:
-            with _torch.no_grad():
-                pred = model(xg).detach().numpy().astype("float32")
-                r2te = r2_score(model(xte), yte)
-                r2tr = r2_score(model(xtr), ytr)
-            a = model.a.detach().abs().numpy().astype("float32")
-            res_q.put({"id": jid, "ep": ep, "pred": pred, "losses": list(losses),
-                       "r2_te": r2te, "r2_tr": r2tr, "loss": losses[-1], "a": a,
-                       "n_params": model.n_params(), "done": ep >= epochs})
-
-
-# --------------------------------------------------------------------------- #
 # training + metric
 # --------------------------------------------------------------------------- #
 def r2_score(pred: torch.Tensor, y: torch.Tensor) -> float:

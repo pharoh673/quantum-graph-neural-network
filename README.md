@@ -94,8 +94,8 @@ the accuracy.
 - **Add qubit** — click empty space (adds a qubit, up to 6).
 - **Remove qubit** — click a qubit.
 - **Toggle edge** — click two qubits to add/remove an entangling gate.
-- **▶ Train this model** — fits the current architecture. Training runs in a
-  **separate process**, so the window never freezes — you watch the prediction
+- **▶ Train this model** — fits the current architecture. Training runs in
+  small live chunks so the window stays responsive — you watch the prediction
   curve fit and the **cost (loss) fall** live, then it reports R².
 - **Reset** — back to the starting 3-qubit chain.
 

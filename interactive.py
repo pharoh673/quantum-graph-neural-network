@@ -18,8 +18,7 @@ Run:
 """
 from __future__ import annotations
 
-import multiprocessing as mp
-from queue import Empty
+import time
 from typing import Dict, Tuple
 
 import numpy as np
@@ -29,7 +28,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
-from circuit_model import make_dataset, persistent_worker
+from circuit_model import ArchVQC, make_dataset, r2_score
 
 # ---- palette -------------------------------------------------------------- #
 BG = "#f5f6f8"
@@ -48,7 +47,6 @@ PICK_RADIUS = 0.08
 MAX_QUBITS = 6
 N_LAYERS = 3          # data re-uploading depth (fixed); edges control expressivity
 EPOCHS = 250
-CHUNK_EPOCHS = 10     # worker publishes a fresh curve every this many epochs
 LR = 0.1
 
 
@@ -73,20 +71,14 @@ class ArchLab:
         self._losses = None           # training-loss history (cost vs iteration)
         self._grid = torch.linspace(-np.pi, np.pi, 200)
 
-        # ONE long-lived worker process does all the number-crunching (no shared
-        # GIL) and streams snapshots back through a queue; the main process only
-        # runs light redraws, so the window never freezes. Jobs are cancelled
-        # with an Event (the worker is never killed -> no Queue-teardown hangs).
+        # Training runs in small, TIME-BOUNDED chunks on a matplotlib timer.
+        # Each chunk computes for ~25ms then returns, so the event loop keeps
+        # handling button clicks between chunks (no freeze). Visual updates are
+        # throttled so redraws don't dominate. Pure main thread -> reliable.
         self._training = False
         self._timer = None
-        self._job_id = 0
-        self._cmd_q = mp.Queue()
-        self._res_q = mp.Queue()
-        self._stop_ev = mp.Event()
-        self._proc = mp.Process(target=persistent_worker,
-                                args=(self._cmd_q, self._res_q, self._stop_ev),
-                                daemon=True)
-        self._proc.start()
+        self._tstate = None           # {model, opt, ep, losses} while training
+        self._last_draw = 0.0
 
         # graph state (stable ids -> position)
         self.node_pos: Dict[int, Tuple[float, float]] = {}
@@ -182,7 +174,7 @@ class ArchLab:
     def _invalidate(self):
         """Mark the trained model stale (architecture changed)."""
         self.edge_anchor = None
-        self._cancel_training()
+        self._stop_training()
 
     def _is_trained(self):
         if self.trained_key != self._current_key():
@@ -203,7 +195,7 @@ class ArchLab:
         return cb
 
     def _on_reset(self, _e):
-        self._cancel_training()
+        self._stop_training()
         self.trained_key = None
         self.r2_tr = self.r2_te = self.final_loss = None
         self._pred_curve = self._node_w = self._n_params = self._losses = None
@@ -219,87 +211,80 @@ class ArchLab:
                 pass
             self._timer = None
 
-    def _cancel_training(self):
-        """Tell the worker to abandon the current job (instant, no kill)."""
-        self._job_id += 1            # any in-flight results are now stale
-        self._stop_ev.set()          # worker breaks out within one epoch
+    def _stop_training(self):
+        """Stop any running training instantly (called on edits / reset)."""
         self._stop_timer()
+        self._tstate = None
         self._training = False
-
-    def _drain_results(self):
-        try:
-            while True:
-                self._res_q.get_nowait()
-        except Exception:
-            pass
 
     def _on_train(self, _e):
         ids, idx, n, eidx = self._snapshot()
         if n == 0:
             self.status = "Add at least one qubit before training."
             self.redraw(); return
-        # cancel anything running, then queue a fresh job for the live worker
-        self._job_id += 1
-        self._stop_ev.set()
-        self._drain_results()
-        job = {
-            "id": self._job_id, "n": n, "edges": [list(e) for e in eidx],
-            "L": N_LAYERS, "lr": LR, "epochs": EPOCHS, "chunk": CHUNK_EPOCHS,
-            "data": {
-                "x_train": self.data["x_train"].numpy(),
-                "y_train": self.data["y_train"].numpy(),
-                "x_test": self.data["x_test"].numpy(),
-                "y_test": self.data["y_test"].numpy(),
-                "grid": self._grid.numpy(),
-            },
-        }
-        self._cmd_q.put(job)
+        self._stop_training()
+        model = ArchVQC(n, eidx, L=N_LAYERS, seed=0)
+        opt = torch.optim.Adam(model.parameters(), lr=LR)
+        self._tstate = {"model": model, "opt": opt, "ep": 0, "losses": []}
         self._training = True
         self.trained_key = self._current_key()
         self.r2_tr = self.r2_te = self.final_loss = None
         self._pred_curve = self._node_w = self._n_params = self._losses = None
+        self._last_draw = 0.0
         self.status = f"Training…  0/{EPOCHS}"
         self.redraw()
-        if self._timer is None:
-            self._timer = self.fig.canvas.new_timer(interval=200)
-            self._timer.add_callback(self._poll_training)
+        self._timer = self.fig.canvas.new_timer(interval=30)
+        self._timer.add_callback(self._train_step)
         self._timer.start()
 
-    def _poll_training(self):
-        if not self._training:
+    def _train_step(self):
+        """One timer tick: train for ~25ms, then (throttled) refresh the plots.
+
+        Time-bounding the work and returning quickly lets the GUI event loop run
+        between ticks, so buttons stay responsive instead of freezing.
+        """
+        st = self._tstate
+        if st is None or not self._training:
             return False
-        msg = None
-        try:
-            while True:                       # drain to the latest snapshot
-                m = self._res_q.get_nowait()
-                if m.get("id") == self._job_id:   # ignore stale jobs
-                    msg = m
-        except Empty:
-            pass
-        except Exception:
-            pass
-        if msg is not None:
-            if "error" in msg:
-                print("[archlab] worker error:", msg["error"])
-                self.status = "Training failed (see console)."
-                self._training = False
-                self._stop_timer()
-                self.redraw(); return False
-            self._pred_curve = (self._grid.numpy(), msg["pred"])
-            self.r2_te, self.r2_tr = msg["r2_te"], msg["r2_tr"]
-            self.final_loss, self._node_w = msg["loss"], msg["a"]
-            self._n_params, self._losses = msg["n_params"], msg["losses"]
-            if msg["done"]:
-                verdict = ("great fit!" if self.r2_te > 0.9 else
-                           "decent" if self.r2_te > 0.5 else "poor — try adding edges")
-                self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
-                               f"{self._n_params} weights.")
-                self._training = False
-                self._stop_timer()
-                self.redraw(); return False
-            self.status = (f"Training…  {msg['ep']}/{EPOCHS}    "
-                           f"test R² = {self.r2_te:.3f}")
-        self.redraw()
+        model, opt = st["model"], st["opt"]
+        xtr, ytr = self.data["x_train"], self.data["y_train"]
+        t0 = time.perf_counter()
+        while st["ep"] < EPOCHS and (time.perf_counter() - t0) < 0.025:
+            opt.zero_grad()
+            loss = ((model(xtr) - ytr) ** 2).mean()
+            loss.backward()
+            opt.step()
+            st["losses"].append(float(loss.item()))
+            st["ep"] += 1
+        self._losses = st["losses"]
+        self.final_loss = st["losses"][-1]
+        done = st["ep"] >= EPOCHS
+
+        now = time.perf_counter()
+        if done or (now - self._last_draw) > 0.18:     # throttle visual refresh
+            with torch.no_grad():
+                self._pred_curve = (self._grid.numpy(),
+                                    model(self._grid).detach().numpy())
+                self.r2_te = r2_score(model(self.data["x_test"]), self.data["y_test"])
+                self.r2_tr = r2_score(model(xtr), ytr)
+            self._node_w = model.a.detach().abs().numpy()
+            self._n_params = model.n_params()
+            self._last_draw = now
+            if not done:
+                self.status = (f"Training…  {st['ep']}/{EPOCHS}    "
+                               f"test R² = {self.r2_te:.3f}")
+            self.redraw()
+
+        if done:
+            verdict = ("great fit!" if self.r2_te > 0.9 else
+                       "decent" if self.r2_te > 0.5 else "poor — try adding edges")
+            self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
+                           f"{self._n_params} weights.")
+            self._training = False
+            self._stop_timer()
+            self._tstate = None
+            self.redraw()
+            return False
         return True
 
     def _on_click(self, event):
@@ -470,5 +455,4 @@ def main():
 
 
 if __name__ == "__main__":
-    mp.freeze_support()   # safe no-op for scripts; required if ever frozen to .exe
     main()
