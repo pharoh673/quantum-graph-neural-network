@@ -1,0 +1,144 @@
+"""Architecture-as-a-graph variational quantum model for 1-D regression.
+
+The GUI lets you *design the model* by drawing a graph:
+
+    node  = a qubit
+    edge  = an entangling gate (IsingZZ) between two qubits
+
+That graph defines a variational quantum circuit.  We then TRAIN it (Adam) on a
+small regression dataset and read off its accuracy (R^2).  Different
+architectures -> different accuracy:
+
+  * With NO edges the measured output of each qubit is an independent, low-
+    frequency function of x (frequency <= number of reuploading layers L).
+    A sum of such functions still has frequency <= L, so it CANNOT fit a higher
+    frequency target like sin(3x).
+  * EDGES (entanglement) let the qubits combine their data encodings, unlocking
+    higher frequencies -> the model can finally fit the curve.
+
+So entangling edges aren't decoration: they change what the model can represent.
+"""
+from __future__ import annotations
+
+import functools
+import math
+from typing import List, Tuple
+
+import numpy as np
+import pennylane as qml
+import torch
+import torch.nn as nn
+
+Edge = Tuple[int, int]
+
+
+# --------------------------------------------------------------------------- #
+# dataset
+# --------------------------------------------------------------------------- #
+def make_sine_dataset(n: int = 60, freq: float = 3.0, noise: float = 0.04,
+                      seed: int = 0):
+    """y = sin(freq * x) on x in [-pi, pi], split into train / test subsets."""
+    rng = np.random.default_rng(seed)
+    x = np.linspace(-math.pi, math.pi, n).astype(np.float32)
+    y = (np.sin(freq * x) + rng.normal(0, noise, n)).astype(np.float32)
+    idx = rng.permutation(n)
+    n_test = max(n // 3, 1)
+    te, tr = idx[:n_test], idx[n_test:]
+    return {
+        "x_train": torch.tensor(x[tr]), "y_train": torch.tensor(y[tr]),
+        "x_test": torch.tensor(x[te]), "y_test": torch.tensor(y[te]),
+        "freq": freq, "name": f"sin({freq:g}x) regression",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# circuit (rebuilt per architecture; cached)
+# --------------------------------------------------------------------------- #
+@functools.lru_cache(maxsize=128)
+def _qnode(n: int, edges: Tuple[Edge, ...], L: int):
+    dev = qml.device("default.qubit", wires=max(n, 1))
+
+    @qml.qnode(dev, interface="torch", diff_method="backprop")
+    def circuit(x, rot, ent):
+        for l in range(L):
+            for q in range(n):                       # data re-uploading (broadcast over batch)
+                qml.RX(x, wires=q)
+            for q in range(n):                       # trainable single-qubit rotations
+                qml.RY(rot[l, q, 0], wires=q)
+                qml.RZ(rot[l, q, 1], wires=q)
+            for k, (u, v) in enumerate(edges):       # entangling gates = the edges you drew
+                qml.IsingZZ(ent[l, k], wires=[u, v])
+        return [qml.expval(qml.PauliZ(q)) for q in range(n)]
+
+    return circuit
+
+
+class ArchVQC(nn.Module):
+    """A variational circuit whose entangling topology is the drawn graph."""
+
+    def __init__(self, n: int, edges: List[Edge], L: int = 2, seed: int = 0):
+        super().__init__()
+        torch.manual_seed(seed)
+        self.n = n
+        self.edges = tuple(tuple(e) for e in edges)
+        self.L = L
+        self.rot = nn.Parameter(0.1 * torch.randn(L, max(n, 1), 2))
+        self.ent = nn.Parameter(0.1 * torch.randn(L, max(len(self.edges), 1)))
+        self.a = nn.Parameter(0.1 * torch.randn(max(n, 1)))   # readout weights
+        self.b = nn.Parameter(torch.zeros(1))                 # bias
+        self._circuit = _qnode(n, self.edges, L) if n > 0 else None
+
+    def n_params(self) -> int:
+        return self.L * self.n * 2 + self.L * len(self.edges) + self.n + 1
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.n == 0:
+            return self.b.expand(x.shape[0])
+        out = self._circuit(x, self.rot, self.ent)   # list of (batch,) tensors
+        z = torch.stack(list(out), dim=-1).to(self.a.dtype)   # (batch, n)
+        return z @ self.a + self.b
+
+
+# --------------------------------------------------------------------------- #
+# training + metric
+# --------------------------------------------------------------------------- #
+def r2_score(pred: torch.Tensor, y: torch.Tensor) -> float:
+    ss_res = ((y - pred) ** 2).sum()
+    ss_tot = ((y - y.mean()) ** 2).sum() + 1e-12
+    return float(1.0 - ss_res / ss_tot)
+
+
+def train_arch(n: int, edges: List[Edge], data: dict, L: int = 2,
+               epochs: int = 200, lr: float = 0.1, seed: int = 0):
+    """Train the architecture on the dataset; return model, loss curve, R^2s."""
+    model = ArchVQC(n, edges, L=L, seed=seed)
+    xtr, ytr = data["x_train"], data["y_train"]
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    losses = []
+    for _ in range(epochs):
+        opt.zero_grad()
+        loss = ((model(xtr) - ytr) ** 2).mean()
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.item()))
+    with torch.no_grad():
+        r2_tr = r2_score(model(xtr), ytr)
+        r2_te = r2_score(model(data["x_test"]), data["y_test"])
+    return model, losses, r2_tr, r2_te
+
+
+if __name__ == "__main__":
+    data = make_sine_dataset(seed=0)
+    print(f"dataset: {data['name']}  "
+          f"({len(data['x_train'])} train / {len(data['x_test'])} test)")
+    trials = [
+        ("1 qubit, no edges", 1, []),
+        ("3 qubits, no edges", 3, []),
+        ("3 qubits, chain", 3, [(0, 1), (1, 2)]),
+        ("4 qubits, chain", 4, [(0, 1), (1, 2), (2, 3)]),
+        ("4 qubits, dense", 4, [(0, 1), (1, 2), (2, 3), (0, 2), (1, 3)]),
+    ]
+    for name, n, edges in trials:
+        m, losses, r2tr, r2te = train_arch(n, edges, data, epochs=250, lr=0.1)
+        print(f"{name:<22s} params={m.n_params():3d}  "
+              f"train R2={r2tr:+.3f}  test R2={r2te:+.3f}")
