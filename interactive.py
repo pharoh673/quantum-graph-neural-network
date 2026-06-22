@@ -29,7 +29,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
-from circuit_model import make_dataset, train_worker_proc
+from circuit_model import make_dataset, persistent_worker
 
 # ---- palette -------------------------------------------------------------- #
 BG = "#f5f6f8"
@@ -70,16 +70,23 @@ class ArchLab:
         self._n_params = None
         self._node_w = None           # learned |readout weight| per qubit (colour)
         self._pred_curve = None       # (x_np, y_np) drawn as the prediction line
+        self._losses = None           # training-loss history (cost vs iteration)
         self._grid = torch.linspace(-np.pi, np.pi, 200)
 
-        # background-training state: a SEPARATE PROCESS does the number-crunching
-        # (no shared GIL) and streams snapshots back through a queue; the main
-        # process only runs light redraws, so the window never freezes.
+        # ONE long-lived worker process does all the number-crunching (no shared
+        # GIL) and streams snapshots back through a queue; the main process only
+        # runs light redraws, so the window never freezes. Jobs are cancelled
+        # with an Event (the worker is never killed -> no Queue-teardown hangs).
         self._training = False
         self._timer = None
-        self._proc = None
-        self._queue = None
-        self._train_state = None      # truthy while a run owns the poll timer
+        self._job_id = 0
+        self._cmd_q = mp.Queue()
+        self._res_q = mp.Queue()
+        self._stop_ev = mp.Event()
+        self._proc = mp.Process(target=persistent_worker,
+                                args=(self._cmd_q, self._res_q, self._stop_ev),
+                                daemon=True)
+        self._proc.start()
 
         # graph state (stable ids -> position)
         self.node_pos: Dict[int, Tuple[float, float]] = {}
@@ -92,38 +99,37 @@ class ArchLab:
 
     # ---- figure ----------------------------------------------------------
     def _build_figure(self):
-        self.fig = plt.figure(figsize=(13.5, 7.6), facecolor=BG)
+        self.fig = plt.figure(figsize=(13.5, 8.0), facecolor=BG)
         self.fig.canvas.manager.set_window_title("Quantum model architecture lab")
-        self.fig.text(0.5, 0.955, "Quantum model architecture lab",
+        self.fig.text(0.5, 0.96, "Quantum model architecture lab",
                       ha="center", fontsize=16, fontweight="bold", color=INK)
-        self.fig.text(0.5, 0.918, "The graph you draw is the model · "
+        self.fig.text(0.5, 0.925, "The graph you draw is the model · "
                       "node = qubit · edge = entangling gate",
                       ha="center", fontsize=10.5, color="#555")
-        self.status_txt = self.fig.text(0.5, 0.885, "", ha="center", fontsize=10.5,
+        self.status_txt = self.fig.text(0.5, 0.895, "", ha="center", fontsize=10.5,
                                         color=ACCENT, fontstyle="italic")
 
         # left: architecture editor
-        self.ax = self.fig.add_axes([0.04, 0.36, 0.42, 0.47])
+        self.ax = self.fig.add_axes([0.035, 0.34, 0.45, 0.50])
         self.ax.set_facecolor(PANEL)
 
-        # right: dataset + prediction
-        self.ax_data = self.fig.add_axes([0.56, 0.36, 0.40, 0.47])
-
-        # metrics panel (bottom right)
-        self.ax_metrics = self.fig.add_axes([0.56, 0.05, 0.40, 0.22])
+        # right column: prediction (top), cost curve (middle), metrics (bottom)
+        self.ax_data = self.fig.add_axes([0.56, 0.585, 0.41, 0.255])
+        self.ax_cost = self.fig.add_axes([0.56, 0.345, 0.41, 0.16])
+        self.ax_metrics = self.fig.add_axes([0.56, 0.05, 0.41, 0.22])
         self.ax_metrics.set_axis_off()
 
         # edit-mode buttons (left)
         self.mode_buttons = {}
         for i, (mode, label) in enumerate(self.MODES):
-            bax = self.fig.add_axes([0.04 + i * 0.145, 0.255, 0.13, 0.06])
+            bax = self.fig.add_axes([0.035 + i * 0.15, 0.235, 0.135, 0.06])
             b = Button(bax, label, color=BTN_IDLE, hovercolor="#dfe7f7")
             b.label.set_fontsize(10)
             b.on_clicked(self._set_mode(mode))
             self.mode_buttons[mode] = b
 
         # Train (prominent) + Reset
-        tax = self.fig.add_axes([0.04, 0.12, 0.27, 0.085])
+        tax = self.fig.add_axes([0.035, 0.10, 0.28, 0.085])
         self.train_btn = Button(tax, "▶  Train this model", color=TRAIN_GREEN,
                                 hovercolor="#3cb043")
         self.train_btn.label.set_fontsize(12)
@@ -131,7 +137,7 @@ class ArchLab:
         self.train_btn.label.set_fontweight("bold")
         self.train_btn.on_clicked(self._on_train)
 
-        rax = self.fig.add_axes([0.33, 0.12, 0.13, 0.085])
+        rax = self.fig.add_axes([0.34, 0.10, 0.14, 0.085])
         self.reset_btn = Button(rax, "Reset", color=BTN_IDLE, hovercolor="#dfe7f7")
         self.reset_btn.label.set_fontsize(11)
         self.reset_btn.on_clicked(self._on_reset)
@@ -176,7 +182,7 @@ class ArchLab:
     def _invalidate(self):
         """Mark the trained model stale (architecture changed)."""
         self.edge_anchor = None
-        self._stop_training()
+        self._cancel_training()
 
     def _is_trained(self):
         if self.trained_key != self._current_key():
@@ -197,10 +203,10 @@ class ArchLab:
         return cb
 
     def _on_reset(self, _e):
-        self._stop_training()
+        self._cancel_training()
         self.trained_key = None
         self.r2_tr = self.r2_te = self.final_loss = None
-        self._pred_curve = self._node_w = self._n_params = None
+        self._pred_curve = self._node_w = self._n_params = self._losses = None
         self._seed_graph()
         self.status = "Reset to a 3-qubit chain. Press Train."
         self.redraw()
@@ -213,61 +219,61 @@ class ArchLab:
                 pass
             self._timer = None
 
-    def _kill_worker(self):
+    def _cancel_training(self):
+        """Tell the worker to abandon the current job (instant, no kill)."""
+        self._job_id += 1            # any in-flight results are now stale
+        self._stop_ev.set()          # worker breaks out within one epoch
         self._stop_timer()
-        if self._proc is not None:
-            try:
-                if self._proc.is_alive():
-                    self._proc.terminate()
-            except Exception:
-                pass
-            self._proc = None
-        self._queue = None
-        self._train_state = None
-
-    def _stop_training(self):
-        """Abort any running training (called on edits / reset / a new run)."""
-        self._kill_worker()
         self._training = False
+
+    def _drain_results(self):
+        try:
+            while True:
+                self._res_q.get_nowait()
+        except Exception:
+            pass
 
     def _on_train(self, _e):
         ids, idx, n, eidx = self._snapshot()
         if n == 0:
             self.status = "Add at least one qubit before training."
             self.redraw(); return
-        self._stop_training()
-        key = self._current_key()
-        data_np = {
-            "x_train": self.data["x_train"].numpy(),
-            "y_train": self.data["y_train"].numpy(),
-            "x_test": self.data["x_test"].numpy(),
-            "y_test": self.data["y_test"].numpy(),
-            "grid": self._grid.numpy(),
+        # cancel anything running, then queue a fresh job for the live worker
+        self._job_id += 1
+        self._stop_ev.set()
+        self._drain_results()
+        job = {
+            "id": self._job_id, "n": n, "edges": [list(e) for e in eidx],
+            "L": N_LAYERS, "lr": LR, "epochs": EPOCHS, "chunk": CHUNK_EPOCHS,
+            "data": {
+                "x_train": self.data["x_train"].numpy(),
+                "y_train": self.data["y_train"].numpy(),
+                "x_test": self.data["x_test"].numpy(),
+                "y_test": self.data["y_test"].numpy(),
+                "grid": self._grid.numpy(),
+            },
         }
-        spec = {"n": n, "edges": [list(e) for e in eidx], "L": N_LAYERS,
-                "lr": LR, "epochs": EPOCHS, "chunk": CHUNK_EPOCHS}
-        self._queue = mp.Queue()
-        self._proc = mp.Process(target=train_worker_proc,
-                                args=(spec, data_np, self._queue), daemon=True)
-        self._proc.start()
-        self._train_state = True
+        self._cmd_q.put(job)
         self._training = True
-        self.trained_key = key
+        self.trained_key = self._current_key()
         self.r2_tr = self.r2_te = self.final_loss = None
-        self._pred_curve = self._node_w = self._n_params = None
-        self.status = f"Starting trainer…  0/{EPOCHS}"
+        self._pred_curve = self._node_w = self._n_params = self._losses = None
+        self.status = f"Training…  0/{EPOCHS}"
         self.redraw()
-        self._timer = self.fig.canvas.new_timer(interval=200)
-        self._timer.add_callback(self._poll_training)
+        if self._timer is None:
+            self._timer = self.fig.canvas.new_timer(interval=200)
+            self._timer.add_callback(self._poll_training)
         self._timer.start()
 
     def _poll_training(self):
-        if self._train_state is None or self._queue is None:
+        if not self._training:
             return False
         msg = None
         try:
             while True:                       # drain to the latest snapshot
-                msg = self._queue.get_nowait()
+                m = self._res_q.get_nowait()
+                if m.get("id") == self._job_id:   # ignore stale jobs
+                    msg = m
         except Empty:
             pass
         except Exception:
@@ -277,19 +283,19 @@ class ArchLab:
                 print("[archlab] worker error:", msg["error"])
                 self.status = "Training failed (see console)."
                 self._training = False
-                self._kill_worker()
+                self._stop_timer()
                 self.redraw(); return False
             self._pred_curve = (self._grid.numpy(), msg["pred"])
             self.r2_te, self.r2_tr = msg["r2_te"], msg["r2_tr"]
             self.final_loss, self._node_w = msg["loss"], msg["a"]
-            self._n_params = msg["n_params"]
+            self._n_params, self._losses = msg["n_params"], msg["losses"]
             if msg["done"]:
                 verdict = ("great fit!" if self.r2_te > 0.9 else
                            "decent" if self.r2_te > 0.5 else "poor — try adding edges")
                 self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
                                f"{self._n_params} weights.")
                 self._training = False
-                self._kill_worker()
+                self._stop_timer()
                 self.redraw(); return False
             self.status = (f"Training…  {msg['ep']}/{EPOCHS}    "
                            f"test R² = {self.r2_te:.3f}")
@@ -376,8 +382,29 @@ class ArchLab:
 
         # ---- dataset panel ----
         self._draw_data(n, eidx, trained)
+        self._draw_cost()
         self._draw_metrics(n, eidx, trained)
         self.fig.canvas.draw_idle()
+
+    def _draw_cost(self):
+        ax = self.ax_cost; ax.clear()
+        ax.set_title("Cost (training loss vs iteration)", fontsize=10.5,
+                     color=INK, fontweight="bold")
+        ax.set_xlabel("iteration (epoch)", fontsize=8.5)
+        ax.set_ylabel("MSE loss", fontsize=8.5)
+        ax.tick_params(labelsize=8)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        if self._losses:
+            ax.plot(range(1, len(self._losses) + 1), self._losses,
+                    color=ACCENT, lw=2)
+            ax.set_xlim(0, EPOCHS)
+            ax.set_ylim(0, max(self._losses) * 1.05 + 1e-6)
+        else:
+            ax.set_xlim(0, EPOCHS); ax.set_ylim(0, 1)
+            ax.text(0.5, 0.5, "press Train to see the loss fall",
+                    ha="center", va="center", color="#aaa", fontsize=9,
+                    transform=ax.transAxes)
 
     def _draw_data(self, n, eidx, trained):
         ax = self.ax_data; ax.clear()

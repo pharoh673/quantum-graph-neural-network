@@ -88,13 +88,15 @@ python interactive.py
 ```
 
 On the **left** you build your model; on the **right** you see the dataset
-(true points) and your model's prediction.
+(true points) with your model's prediction, a **cost-vs-iteration** curve, and
+the accuracy.
 
 - **Add qubit** — click empty space (adds a qubit, up to 6).
 - **Remove qubit** — click a qubit.
 - **Toggle edge** — click two qubits to add/remove an entangling gate.
-- **▶ Train this model** — fits the current architecture (training runs live, so
-  the window stays responsive and you watch the curve improve) and reports R².
+- **▶ Train this model** — fits the current architecture. Training runs in a
+  **separate process**, so the window never freezes — you watch the prediction
+  curve fit and the **cost (loss) fall** live, then it reports R².
 - **Reset** — back to the starting 3-qubit chain.
 
 **Try this:** start from the 3-qubit chain → press **Train** (~93%). Switch to
