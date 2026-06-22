@@ -18,6 +18,7 @@ Run:
 """
 from __future__ import annotations
 
+import threading
 from typing import Dict, Tuple
 
 import numpy as np
@@ -46,7 +47,7 @@ PICK_RADIUS = 0.08
 MAX_QUBITS = 6
 N_LAYERS = 3          # data re-uploading depth (fixed); edges control expressivity
 EPOCHS = 250
-CHUNK_EPOCHS = 10     # epochs per timer tick (keeps the GUI responsive)
+CHUNK_EPOCHS = 10     # worker publishes a fresh curve every this many epochs
 LR = 0.1
 
 
@@ -66,9 +67,13 @@ class ArchLab:
         self.r2_tr = self.r2_te = None
         self.final_loss = None
 
-        # incremental-training state (timer-driven, so the UI never freezes)
+        # background-training state (compute on a worker thread, redraw on a
+        # lightweight main-thread timer, so the window never freezes)
         self._timer = None
         self._train_state = None
+        self._train_thread = None
+        self._pred_curve = None            # (x_np, y_np) drawn as the prediction
+        self._grid = torch.linspace(-np.pi, np.pi, 200)
 
         # graph state (stable ids -> position)
         self.node_pos: Dict[int, Tuple[float, float]] = {}
@@ -165,7 +170,7 @@ class ArchLab:
     def _invalidate(self):
         """Mark the trained model stale (architecture changed)."""
         self.edge_anchor = None
-        self._stop_timer()
+        self._stop_training()
 
     def _is_trained(self):
         return self.model is not None and self.trained_key == self._current_key()
@@ -184,8 +189,9 @@ class ArchLab:
         return cb
 
     def _on_reset(self, _e):
+        self._stop_training()
         self.model = None; self.trained_key = None
-        self.r2_tr = self.r2_te = self.final_loss = None
+        self.r2_tr = self.r2_te = self.final_loss = self._pred_curve = None
         self._seed_graph()
         self.status = "Reset to a 3-qubit chain. Press Train."
         self.redraw()
@@ -197,55 +203,86 @@ class ArchLab:
             except Exception:
                 pass
             self._timer = None
+
+    def _stop_training(self):
+        """Signal the worker thread to stop and tear down the poll timer."""
+        if self._train_state is not None:
+            self._train_state["shared"]["stop"] = True
+        self._stop_timer()
         self._train_state = None
+        self._train_thread = None
 
     def _on_train(self, _e):
         ids, idx, n, eidx = self._snapshot()
         if n == 0:
             self.status = "Add at least one qubit before training."
             self.redraw(); return
-        self._stop_timer()
+        self._stop_training()
         model = ArchVQC(n, eidx, L=N_LAYERS, seed=0)
         opt = torch.optim.Adam(model.parameters(), lr=LR)
-        self._train_state = {"model": model, "opt": opt, "ep": 0}
+        shared = {"ep": 0, "r2_te": None, "r2_tr": None, "loss": None,
+                  "pred": None, "done": False, "stop": False}
+        self._train_state = {"model": model, "shared": shared}
         self.model = model
         self.trained_key = self._current_key()
-        self.r2_tr = self.r2_te = self.final_loss = None
+        self.r2_tr = self.r2_te = self.final_loss = self._pred_curve = None
         self.status = f"Training…  0/{EPOCHS}"
         self.redraw()
-        # train a few epochs per timer tick so the window stays responsive
-        self._timer = self.fig.canvas.new_timer(interval=1)
-        self._timer.add_callback(self._train_step)
+
+        # heavy compute on a daemon thread; main thread only redraws
+        self._train_thread = threading.Thread(
+            target=self._train_worker, args=(model, opt, shared), daemon=True)
+        self._train_thread.start()
+        self._timer = self.fig.canvas.new_timer(interval=120)
+        self._timer.add_callback(self._poll_training)
         self._timer.start()
 
-    def _train_step(self):
+    def _train_worker(self, model, opt, shared):
+        """Runs off the main thread — must NOT touch matplotlib."""
+        xtr, ytr = self.data["x_train"], self.data["y_train"]
+        xte, yte = self.data["x_test"], self.data["y_test"]
+        xg = self._grid
+        try:
+            for ep in range(1, EPOCHS + 1):
+                if shared["stop"]:
+                    return
+                opt.zero_grad()
+                loss = ((model(xtr) - ytr) ** 2).mean()
+                loss.backward()
+                opt.step()
+                if ep % CHUNK_EPOCHS == 0 or ep == EPOCHS:
+                    with torch.no_grad():
+                        shared["pred"] = model(xg).detach().numpy()
+                        shared["r2_te"] = r2_score(model(xte), yte)
+                        shared["r2_tr"] = r2_score(model(xtr), ytr)
+                    shared["loss"] = float(loss.item())
+                    shared["ep"] = ep
+        finally:
+            shared["done"] = True
+
+    def _poll_training(self):
         st = self._train_state
         if st is None:
             return False
-        model, opt = st["model"], st["opt"]
-        xtr, ytr = self.data["x_train"], self.data["y_train"]
-        last = 0.0
-        for _ in range(CHUNK_EPOCHS):
-            opt.zero_grad()
-            loss = ((model(xtr) - ytr) ** 2).mean()
-            loss.backward()
-            opt.step()
-            last = float(loss.item())
-            st["ep"] += 1
-            if st["ep"] >= EPOCHS:
-                break
-        self.final_loss = last
-        with torch.no_grad():
-            self.r2_te = r2_score(model(self.data["x_test"]), self.data["y_test"])
-            self.r2_tr = r2_score(model(xtr), ytr)
-        if st["ep"] >= EPOCHS:
-            verdict = ("great fit!" if self.r2_te > 0.9 else
-                       "decent" if self.r2_te > 0.5 else "poor — try adding edges")
-            self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
-                           f"{model.n_params()} weights.")
+        sh = st["shared"]
+        if sh["pred"] is not None:
+            self._pred_curve = (self._grid.numpy(), sh["pred"])
+            self.r2_te, self.r2_tr, self.final_loss = sh["r2_te"], sh["r2_tr"], sh["loss"]
+        if sh["done"]:
+            if sh["ep"] >= EPOCHS and self.r2_te is not None:
+                verdict = ("great fit!" if self.r2_te > 0.9 else
+                           "decent" if self.r2_te > 0.5 else "poor — try adding edges")
+                self.status = (f"Trained: test R² = {self.r2_te:.3f}  ({verdict})  ·  "
+                               f"{st['model'].n_params()} weights.")
+            else:
+                self.status = "Training stopped."
             self._stop_timer()
-        else:
-            self.status = (f"Training…  {st['ep']}/{EPOCHS}    "
+            self._train_state = None
+            self._train_thread = None
+            self.redraw()
+            return False
+        if self.r2_te is not None:
+            self.status = (f"Training…  {sh['ep']}/{EPOCHS}    "
                            f"test R² = {self.r2_te:.3f}")
         self.redraw()
         return True
@@ -297,6 +334,7 @@ class ArchLab:
         self._refresh_buttons()
         self.status_txt.set_text(self.status)
         trained = self._is_trained()
+        done = trained and self._train_state is None   # finished (safe to read model)
 
         # ---- architecture panel ----
         self.ax.clear()
@@ -306,13 +344,16 @@ class ArchLab:
             s.set_color("#d0d3da")
         self.ax.set_title("Your quantum model  (node = qubit · edge = entangler)",
                           fontsize=11, color=INK, pad=8)
-        # node colours = learned readout weight |a| if trained, else neutral
-        if trained:
-            a = self.model.a.detach().abs().numpy()
-            a = a / (a.max() + 1e-9)
-            ncolors = {nid: NODE_CMAP(0.15 + 0.8 * a[idx[nid]]) for nid in ids}
-        else:
-            ncolors = {nid: "#9aa3b2" for nid in ids}
+        # node colours = learned readout weight |a| once training has finished,
+        # else neutral (avoid reading model params while the worker writes them)
+        ncolors = {nid: "#9aa3b2" for nid in ids}
+        if done:
+            try:
+                a = self.model.a.detach().abs().numpy()
+                a = a / (a.max() + 1e-9)
+                ncolors = {nid: NODE_CMAP(0.15 + 0.8 * a[idx[nid]]) for nid in ids}
+            except Exception:
+                pass
         for (a, b) in self.edges:
             (xa, ya), (xb, yb) = self.node_pos[a], self.node_pos[b]
             self.ax.plot([xa, xb], [ya, yb], color=EDGE_COLOR, lw=3, alpha=0.85, zorder=1)
@@ -343,13 +384,9 @@ class ArchLab:
         ax.scatter(d["x_test"].numpy(), d["y_test"].numpy(), s=40,
                    facecolors="none", edgecolors="#222", linewidths=1.0,
                    label="test (true y)")
-        if trained:
-            xg = torch.linspace(float(d["x_train"].min()),
-                                float(d["x_train"].max()), 200)
-            with torch.no_grad():
-                yg = self.model(xg).numpy()
-            ax.plot(xg.numpy(), yg, color=PRED_COLOR, lw=2.4,
-                    label="model prediction")
+        if trained and self._pred_curve is not None:
+            xg, yg = self._pred_curve
+            ax.plot(xg, yg, color=PRED_COLOR, lw=2.4, label="model prediction")
         ax.set_xlabel("x", fontsize=9); ax.set_ylabel("y", fontsize=9)
         ax.tick_params(labelsize=8)
         ax.legend(fontsize=8.5, loc="upper right", framealpha=0.9)
