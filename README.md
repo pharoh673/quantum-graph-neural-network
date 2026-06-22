@@ -13,7 +13,7 @@ and watch its accuracy on the dataset change in real time.
 > paid services. The quantum circuit is *simulated* on your CPU.
 
 <p align="center">
-  <img src="assets/lab_chain.png" width="860" alt="Architecture lab: a 3-qubit chain fits the data">
+  <img src="assets/lab_good.png" width="860" alt="Architecture lab: a 4-qubit chain fits the wave">
 </p>
 
 ---
@@ -31,30 +31,37 @@ Press **Train** and the app tunes the circuit's knobs (with ordinary gradient
 descent) to fit a dataset. The dataset is shown on the right as **true data
 points**, and the model's prediction is drawn on top as a red curve.
 
-The demo dataset is a **wavy line, `y = sin(3x)`** — a deliberately tricky
-regression problem.
+The demo dataset is a **chirp wave, `y = sin(1.2·x²)`** — a wave that gets
+wigglier toward the edges, so it's genuinely hard and rewards a richer model.
 
 ---
 
 ## 👀 The big idea you can see for yourself
 
-**Edges are not decoration — they decide what the model can learn.**
+**Accuracy climbs as you add edges, then qubits — step by step.**
 
-| Your architecture | Result |
-|---|---|
-| 3 qubits, **no edges** | red curve is nearly flat — **fails** (accuracy ≈ 0%) |
-| 3 qubits, **a chain of 2 edges** | red curve matches the wave — **fits** (accuracy ≈ 100%) |
+| Your architecture | Test accuracy (R²) | What the curve does |
+|---|---|---|
+| any qubits, **no edges** | ≈ **−0.40** (≈ 0%) | nearly flat — can't bend at all |
+| **2 qubits + 1 edge** | ≈ **0.67** | catches the shape, misses fast wiggles |
+| **3 qubits + chain** | ≈ **0.93** | follows the wave well |
+| **4 qubits + chain** | ≈ **0.94** | fits even the tight wiggles |
 
-Without entangling edges, each qubit can only make a slow, low-frequency wiggle,
-so the model *cannot* bend enough to follow `sin(3x)`. Add the entangling edges
-and the qubits combine their efforts — suddenly the same data fits almost
-perfectly.
+Two lessons fall out of this:
+
+1. **Edges unlock learning.** With *no* entangling edges, each qubit can only make
+   a slow wiggle — adding more qubits changes nothing (still ≈ −0.40). You need
+   edges for the qubits to combine and reach higher frequencies.
+2. **Then qubits add capacity.** Once edges exist, adding qubits keeps pushing the
+   accuracy up (0.67 → 0.93 → 0.94).
 
 <p align="center">
-  <img src="assets/lab_noedges.png" width="860" alt="Architecture lab: no edges fails to fit">
+  <img src="assets/lab_fail.png" width="430" alt="no edges: flat, fails">
+  <img src="assets/lab_partial.png" width="430" alt="2 qubits 1 edge: partial fit">
 </p>
 
-*Same 3 qubits, edges removed → the model can no longer follow the curve.*
+*Left: no edges → flat line (fails). Right: 2 qubits + 1 edge → partial fit. Add
+more qubits/edges (top image) → near-perfect.*
 
 ---
 
@@ -62,8 +69,10 @@ perfectly.
 
 - 🧩 **Architecture = capability.** The graph you draw literally sets what the
   model can represent. More/better-connected = more expressive.
-- 🔗 **Entanglement does real work.** Removing the edges drops accuracy from
-  ~100% to ~0% on the very same data — a clean, honest demonstration.
+- 🔗 **Edges do real work.** No edges ⇒ the model stays flat (≈ 0%) no matter how
+  many qubits you add. Adding entangling edges is what unlocks the fit.
+- 📈 **A real gradient.** Accuracy climbs smoothly (≈0% → 67% → 93% → 94%) as you
+  enrich the architecture — not an all-or-nothing switch.
 - 🎛️ **You train it.** Each architecture gets its own weights via gradient descent
   and its own measured accuracy (R²) on a held-out test subset.
 - 🖥️ **Local & honest.** This is **not** a "quantum is faster" claim — it's a
@@ -87,9 +96,10 @@ On the **left** you build your model; on the **right** you see the dataset
 - **▶ Train this model** — fits the current architecture and reports accuracy.
 - **Reset** — back to the starting 3-qubit chain.
 
-**Try this:** start from the 3-qubit chain → press **Train** (≈100%). Now switch
-to *Toggle edge*, remove both edges → press **Train** again. Watch the red curve
-go flat and the accuracy collapse. Add the edges back → it fits again.
+**Try this:** start from the 3-qubit chain → press **Train** (~93%). Switch to
+*Toggle edge* and remove both edges → **Train** again: the curve goes flat and
+accuracy collapses to ~0%. Add the edges back, then add a 4th qubit + edge →
+**Train**: watch the accuracy climb past 94%.
 
 ---
 
@@ -127,12 +137,12 @@ y = sum(a_q * <Z_q>) + b                                   # 4) read out + tiny 
 | Accuracy | **R²** on a held-out test subset |
 
 **Why no edges = failure:** without entanglers, each qubit's measurement is its
-*own* independent function of `x`, and with `L=2` layers that function can only
-wiggle slowly (low frequency). A sum of slow wiggles is still slow, so it can't
-follow `sin(3x)`. Entangling edges let the qubits *combine* their encodings,
-reaching the higher frequencies needed to fit the curve. (This is the
-[data-encoding expressivity](https://arxiv.org/abs/2008.08605) result, made
-clickable.)
+*own* independent function of `x`, limited to slow, low-frequency wiggles. A sum
+of slow wiggles is still slow, so it can't follow the fast parts of the chirp —
+and adding more qubits doesn't help. Entangling edges let the qubits *combine*
+their encodings, reaching the higher frequencies needed to fit the curve. (This
+is the [data-encoding expressivity](https://arxiv.org/abs/2008.08605) result,
+made clickable.)
 
 ---
 

@@ -35,20 +35,48 @@ Edge = Tuple[int, int]
 # --------------------------------------------------------------------------- #
 # dataset
 # --------------------------------------------------------------------------- #
-def make_sine_dataset(n: int = 60, freq: float = 3.0, noise: float = 0.04,
-                      seed: int = 0):
-    """y = sin(freq * x) on x in [-pi, pi], split into train / test subsets."""
+def _target(kind: str, x: np.ndarray) -> np.ndarray:
+    if kind == "chirp":      # frequency-sweep wave: gets wigglier toward the edges
+        return np.sin(1.2 * x * x)
+    if kind == "multi":      # two mixed frequencies
+        return np.sin(2 * x) + 0.7 * np.sin(5 * x)
+    if kind == "sine":       # simple single frequency
+        return np.sin(3 * x)
+    raise ValueError(kind)
+
+
+_NAMES = {
+    "chirp": "chirp wave  sin(1.2·x²)",
+    "multi": "mixed wave  sin(2x)+0.7·sin(5x)",
+    "sine": "sin(3x)",
+}
+
+
+def make_dataset(kind: str = "chirp", n: int = 60, noise: float = 0.03,
+                 seed: int = 0):
+    """A 1-D regression dataset, split into train / test subsets.
+
+    Default is the ``chirp`` wave -- hard enough that accuracy improves
+    *gradually* as you add qubits and entangling edges.
+    """
     rng = np.random.default_rng(seed)
     x = np.linspace(-math.pi, math.pi, n).astype(np.float32)
-    y = (np.sin(freq * x) + rng.normal(0, noise, n)).astype(np.float32)
+    y = _target(kind, x).astype(np.float32)
+    y = y / (np.max(np.abs(y)) + 1e-9)               # normalise to ~[-1, 1]
+    y = y + rng.normal(0, noise, n).astype(np.float32)
     idx = rng.permutation(n)
     n_test = max(n // 3, 1)
     te, tr = idx[:n_test], idx[n_test:]
     return {
         "x_train": torch.tensor(x[tr]), "y_train": torch.tensor(y[tr]),
         "x_test": torch.tensor(x[te]), "y_test": torch.tensor(y[te]),
-        "freq": freq, "name": f"sin({freq:g}x) regression",
+        "kind": kind, "name": _NAMES[kind],
     }
+
+
+# backwards-compatible alias
+def make_sine_dataset(seed: int = 0):
+    return make_dataset("chirp", seed=seed)
 
 
 # --------------------------------------------------------------------------- #
@@ -128,17 +156,18 @@ def train_arch(n: int, edges: List[Edge], data: dict, L: int = 2,
 
 
 if __name__ == "__main__":
-    data = make_sine_dataset(seed=0)
+    data = make_dataset("chirp", seed=0)
     print(f"dataset: {data['name']}  "
           f"({len(data['x_train'])} train / {len(data['x_test'])} test)")
     trials = [
-        ("1 qubit, no edges", 1, []),
+        ("2 qubits, no edges", 2, []),
+        ("2 qubits, 1 edge", 2, [(0, 1)]),
         ("3 qubits, no edges", 3, []),
         ("3 qubits, chain", 3, [(0, 1), (1, 2)]),
         ("4 qubits, chain", 4, [(0, 1), (1, 2), (2, 3)]),
         ("4 qubits, dense", 4, [(0, 1), (1, 2), (2, 3), (0, 2), (1, 3)]),
     ]
     for name, n, edges in trials:
-        m, losses, r2tr, r2te = train_arch(n, edges, data, epochs=250, lr=0.1)
+        m, losses, r2tr, r2te = train_arch(n, edges, data, L=3, epochs=250, lr=0.1)
         print(f"{name:<22s} params={m.n_params():3d}  "
               f"train R2={r2tr:+.3f}  test R2={r2te:+.3f}")

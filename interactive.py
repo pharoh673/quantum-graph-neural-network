@@ -27,7 +27,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
-from circuit_model import ArchVQC, make_sine_dataset, train_arch, r2_score
+from circuit_model import ArchVQC, make_dataset, train_arch, r2_score
 
 # ---- palette -------------------------------------------------------------- #
 BG = "#f5f6f8"
@@ -44,8 +44,8 @@ NODE_CMAP = plt.get_cmap("viridis")
 
 PICK_RADIUS = 0.08
 MAX_QUBITS = 6
-N_LAYERS = 2          # data re-uploading depth (fixed); edges control expressivity
-EPOCHS = 200
+N_LAYERS = 3          # data re-uploading depth (fixed); edges control expressivity
+EPOCHS = 250
 LR = 0.1
 
 
@@ -344,7 +344,7 @@ class ArchLab:
 
 
 def main():
-    data = make_sine_dataset(seed=0)
+    data = make_dataset("chirp", seed=0)
     print(f"[archlab] dataset: {data['name']}")
     ArchLab(data)
     plt.show()
